@@ -108,3 +108,8 @@ python concat_videos.py
 - 注意：脚本内配置的字体文件为 `C:/Windows/Fonts/msyh.ttc`（微软雅黑），请确认系统中有该字体
 
 > 注意：4 个脚本顶部都有硬编码的绝对路径（`e:\DS2EdgeAnimDealer`、`D:\ffmpeg\...` 等），换机器/换目录时需先修改这些配置。
+
+## Credits
+
+- [Odradek](https://github.com/ShadelessFox/odradek/) — [ShadelessFox](https://github.com/ShadelessFox)，Decima 游戏资源导出工具
+- <span title="Discord@id_daemon">id-daemon</span> — `utiles/Edgetosmd_i.exe`（edgeanim 转 SMD 工具）
