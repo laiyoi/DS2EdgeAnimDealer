@@ -1,0 +1,429 @@
+"""Full pipeline: extract binaries, decode, convert to SMD, add headers, label/sound rename.
+
+Chains:
+  .json → base64 decode → .edgeskel / .edgeanima
+  edgeanimdecompiler64.exe → .txt
+  Edgetosmd_i.exe → .smd
+  Add nodes header from skeleton JSON Joints
+  Export events/sounds via odradek → extract labels + sound resource names
+  Rename to: SkelAnimaRes_x_y_{body/arm}_{text}_{sound}.smd
+"""
+import json
+import base64
+import subprocess
+import re
+from pathlib import Path
+
+base_dir = Path(r"e:\DS2EdgeAnimDealer")
+skel_json_dir = base_dir / "Skelejson"
+anim_json_dir = base_dir / "SkeleAnimaRes"
+utiles_dir = base_dir / "utiles"
+events_dir = base_dir / "events_out"
+
+skel_out_dir = base_dir / "edgeskel_output"
+anim_out_dir = base_dir / "edgeanima_output"
+txt_out_dir = base_dir / "txt_output"
+smd_out_dir = base_dir / "smd_output"
+
+for d in [skel_out_dir, anim_out_dir, txt_out_dir, smd_out_dir, events_dir]:
+    d.mkdir(parents=True, exist_ok=True)
+
+decompiler_exe = utiles_dir / "edgeanimdecompiler64.exe"
+tosmd_exe = utiles_dir / "Edgetosmd_i.exe"
+
+odradek = Path(r"D:\下载\odradek\odradek.exe")
+game_src = r"K:\SteamLibrary\steamapps\common\DEATH STRANDING 2 - ON THE BEACH"
+
+BATCH_SIZE = 50
+
+# Skeleton type mapping
+SKELETON_TYPES = {"31371": "body", "54425": "arm"}
+
+# ============================================================
+# Step 1: Extract EdgeAnimSkeleton → .edgeskel
+# ============================================================
+print("=" * 60)
+print("Step 1: Extracting EdgeAnimSkeleton → .edgeskel")
+print("=" * 60)
+for skel_file in sorted(skel_json_dir.glob("*.json")):
+    data = json.loads(skel_file.read_text(encoding="utf-8"))
+    skel_b64 = data.get("EdgeAnimSkeleton", "")
+    if not skel_b64:
+        print(f"  WARNING: No EdgeAnimSkeleton in {skel_file.name}")
+        continue
+    skel_bytes = base64.b64decode(skel_b64)
+    out_path = skel_out_dir / f"{skel_file.stem}.edgeskel"
+    out_path.write_bytes(skel_bytes)
+    print(f"  Saved: {out_path.name} ({len(skel_bytes)} bytes)")
+
+# ============================================================
+# Step 2: Extract AnimationData → .edgeanima
+# ============================================================
+print("=" * 60)
+print("Step 2: Extracting AnimationData → .edgeanima")
+print("=" * 60)
+anim_files = sorted(anim_json_dir.glob("*.json"))
+for anim_file in anim_files:
+    data = json.loads(anim_file.read_text(encoding="utf-8"))
+    anim_b64 = data.get("AnimationData", "")
+    if not anim_b64:
+        print(f"  WARNING: No AnimationData in {anim_file.name}")
+        continue
+    anim_bytes = base64.b64decode(anim_b64)
+    out_path = anim_out_dir / f"{anim_file.stem}.edgeanima"
+    out_path.write_bytes(anim_bytes)
+    print(f"  Saved: {out_path.name} ({len(anim_bytes)} bytes)")
+
+# ============================================================
+# Step 3, 4, 5: .edgeanima → .txt → .smd + Fix headers
+# ============================================================
+print("=" * 60)
+print("Step 3 & 4: Decoding .edgeanima → .txt, then Edgetosmd_i.exe → .smd")
+print("=" * 60)
+
+# Collect: anim_stem → (skeleton_group_id, skeleton_index, body/arm)
+anim_skeleton_info: dict[str, tuple] = {}
+
+for anim_file in anim_files:
+    data = json.loads(anim_file.read_text(encoding="utf-8"))
+    anim_b64 = data.get("AnimationData", "")
+    if not anim_b64:
+        continue
+
+    base_name = anim_file.stem
+    anim_anima = anim_out_dir / f"{base_name}.edgeanima"
+
+    # Parse skeleton reference
+    skel_ref = data.get("Skeleton", "")
+    m = re.search(r'<ref to (\d+):(\d+)>', skel_ref)
+    if not m:
+        print(f"  WARNING: Cannot parse skeleton ref in {base_name}: '{skel_ref}'")
+        continue
+
+    skel_gid = m.group(1)
+    skel_idx = m.group(2)
+    skel_filename = f"Skeleton_{skel_gid}_{skel_idx}.json"
+    skel_json_path = skel_json_dir / skel_filename
+    if not skel_json_path.exists():
+        print(f"  WARNING: Skeleton file not found: {skel_filename}")
+        continue
+
+    # Determine body/arm type
+    skel_type = SKELETON_TYPES.get(skel_gid, "")
+    anim_skeleton_info[base_name] = (skel_gid, skel_idx, skel_type)
+
+    # Ensure .edgeskel exists
+    skel_edgeskel = skel_out_dir / f"{skel_json_path.stem}.edgeskel"
+    if not skel_edgeskel.exists():
+        skel_data = json.loads(skel_json_path.read_text(encoding="utf-8"))
+        skel_b64 = skel_data.get("EdgeAnimSkeleton", "")
+        if not skel_b64:
+            print(f"  ERROR: No EdgeAnimSkeleton in {skel_filename}")
+            continue
+        skel_edgeskel.write_bytes(base64.b64decode(skel_b64))
+        print(f"  Created: {skel_edgeskel.name}")
+
+    # Step 3: edgeanimdecompiler64.exe -skel <edgeskel> -anim <edgeanima>
+    txt_out_path = txt_out_dir / f"{base_name}.txt"
+    if not txt_out_path.exists():
+        print(f"  Running: edgeanimdecompiler64.exe -skel {skel_edgeskel.name} -anim {anim_anima.name}")
+        try:
+            with txt_out_path.open("w", encoding="utf-8") as out_f:
+                subprocess.run(
+                    [str(decompiler_exe), "-skel", str(skel_edgeskel), "-anim", str(anim_anima), "-txt"],
+                    stdout=out_f, stderr=subprocess.PIPE, check=True, timeout=120
+                )
+            print(f"  Decoded: {txt_out_path.name} ({txt_out_path.stat().st_size} bytes)")
+        except subprocess.TimeoutExpired:
+            print(f"  ERROR: Timeout decoding {base_name}")
+            continue
+        except subprocess.CalledProcessError as e:
+            err = e.stderr.decode("utf-8", errors="replace") if e.stderr else ""
+            print(f"  ERROR: Failed to decode {base_name}: {err.strip()}")
+            continue
+    else:
+        pass  # txt already exists, skip
+
+    # Step 4: Edgetosmd_i.exe — txt → SMD (outputs to CWD, same dir as txt)
+    smd_orig_path = smd_out_dir / f"{base_name}.smd"
+    if not smd_orig_path.exists():
+        print(f"  Running: Edgetosmd_i.exe {txt_out_path.name}")
+        try:
+            subprocess.run(
+                [str(tosmd_exe), str(txt_out_path)],
+                cwd=str(txt_out_dir),  # exe outputs .smd to CWD
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                check=True, timeout=120
+            )
+            # Edgetosmd_i.exe outputs .smd to CWD (=txt_out_dir)
+            tmp_smd = txt_out_path.with_suffix(".smd")
+            if tmp_smd.exists():
+                tmp_smd.replace(smd_orig_path)
+                print(f"  Converted: {smd_orig_path.name} ({smd_orig_path.stat().st_size} bytes)")
+            else:
+                print(f"  ERROR: Edgetosmd_i.exe didn't produce {tmp_smd.name}")
+                continue
+        except subprocess.TimeoutExpired:
+            print(f"  ERROR: Timeout converting {base_name}")
+            continue
+        except subprocess.CalledProcessError as e:
+            err = e.stderr.decode("utf-8", errors="replace") if e.stderr else ""
+            print(f"  ERROR: Edgetosmd_i.exe failed on {base_name}: {err.strip()}")
+            continue
+
+# ============================================================
+# Step 6: Fix SMD headers - add nodes section with real joint names
+# ============================================================
+print("=" * 60)
+print("Step 6: Fixing SMD headers - adding nodes section with real joint names")
+print("=" * 60)
+
+
+def load_joint_names(skel_json_path: Path):
+    data = json.loads(skel_json_path.read_text(encoding="utf-8"))
+    names = []
+    for j in data.get("Joints", []):
+        names.append(j.get("Name", f"joint_{len(names)}"))
+    return names
+
+
+def parse_joint_hierarchy(txt_content: str):
+    pattern = re.compile(
+        r'Joint\[(\d+)\]\s*\n\s+Name:\s+(0x[0-9a-fA-F]+)\s*\n\s+Parent:\s+(-?\d+)',
+        re.MULTILINE
+    )
+    joints = []
+    for m in pattern.finditer(txt_content):
+        joints.append((int(m.group(1)), m.group(2), int(m.group(3))))
+    return sorted(joints, key=lambda x: x[0])
+
+
+def make_smd_header(joints):
+    lines = ["version 1", "nodes"]
+    for idx, name, parent in joints:
+        lines.append(f'{idx} "{name}" {parent}')
+    lines.append("end")
+    lines.append("skeleton")
+    return "\n".join(lines) + "\n"
+
+
+fixed = 0
+for txt_file in sorted(txt_out_dir.glob("*.txt")):
+    base_name = txt_file.stem
+    smd_file = smd_out_dir / f"{base_name}.smd"
+    if not smd_file.exists():
+        continue
+
+    txt_content = txt_file.read_text(encoding="utf-8")
+    joints = parse_joint_hierarchy(txt_content)
+    if not joints:
+        print(f"  WARNING: No joints found in {txt_file.name}")
+        continue
+
+    # Determine skeleton from txt content
+    skel_path_match = re.search(r'EdgeAnimSkel:\s+(.+)', txt_content)
+    if skel_path_match:
+        edgeskel_path = Path(skel_path_match.group(1).strip())
+        skel_name = edgeskel_path.stem
+        skel_json_path = skel_json_dir / f"{skel_name}.json"
+        if skel_json_path.exists():
+            real_names = load_joint_names(skel_json_path)
+            if len(real_names) == len(joints):
+                joints = [(idx, real_names[idx], parent) for idx, _, parent in joints]
+            else:
+                print(f"  WARNING: Joint count mismatch for {skel_name}: "
+                      f"JSON {len(real_names)} vs TXT {len(joints)}")
+
+    header = make_smd_header(joints)
+    smd_content = smd_file.read_text(encoding="utf-8")
+
+    # Detect & strip existing header (from txt_to_smd.py), then replace with real names
+    skel_marker = "\nskeleton\n"
+    skel_pos = smd_content.find(skel_marker)
+    if skel_pos >= 0:
+        # Has existing header — replace it
+        rest = smd_content[skel_pos + len(skel_marker):]
+    else:
+        # No header (original Edgetosmd.exe output) — prepend
+        rest = smd_content
+
+    smd_file.write_text(header + rest, encoding="utf-8")
+    print(f"  Fixed: {base_name}.smd ({len(joints)} joints)")
+    fixed += 1
+
+print(f"\nSMD headers fixed: {fixed}")
+
+# ============================================================
+# Step 7: Export events via odradek, extract text/sound labels
+# ============================================================
+print("=" * 60)
+print("Step 7: Exporting events and extracting text/sound labels")
+print("=" * 60)
+
+# Build events → anims mapping
+events_to_anim: dict[str, list[str]] = {}
+for anim_file in anim_files:
+    data = json.loads(anim_file.read_text(encoding="utf-8"))
+    events_ref = data.get("Events", "")
+    if not events_ref:
+        continue
+    m = re.search(r'<ref to (\d+):(\d+)>', events_ref)
+    if not m:
+        continue
+    events_to_anim.setdefault(f"{m.group(1)}:{m.group(2)}", []).append(anim_file.stem)
+
+print(f"  {len(events_to_anim)} unique Events references")
+
+# Export events resources if not already present
+existing_events = set()
+for f in events_dir.glob("SkeletonAnimationEventsResource_*.json"):
+    m = re.match(r'SkeletonAnimationEventsResource_(\d+)_(\d+)', f.stem)
+    if m:
+        existing_events.add(f"{m.group(1)}:{m.group(2)}")
+
+all_events_refs = sorted(events_to_anim.keys())
+new_events = [r for r in all_events_refs if r not in existing_events]
+if new_events:
+    print(f"  Exporting {len(new_events)} SkeletonAnimationEventsResource objects...")
+    for i in range(0, len(new_events), BATCH_SIZE):
+        batch = new_events[i:i+BATCH_SIZE]
+        cmd = [str(odradek), "export", "-f", "json", "-s", game_src, "-o", str(events_dir)] + batch
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+
+# Parse events resources, collect texts and sounds
+anim_info: dict[str, dict] = {}
+sound_ref_to_anim: dict[str, list[str]] = {}
+
+for ev_file in sorted(events_dir.glob("SkeletonAnimationEventsResource_*.json")):
+    m = re.match(r'SkeletonAnimationEventsResource_(\d+)_(\d+)', ev_file.stem)
+    if not m:
+        continue
+    ref_key = f"{m.group(1)}:{m.group(2)}"
+    anim_names = events_to_anim.get(ref_key, [])
+
+    data = json.loads(ev_file.read_text(encoding="utf-8"))
+    for event in data.get("Events", []):
+        payload = event.get("Payload", "")
+        pm = re.search(r'<ref to (\d+):(\d+)>', payload)
+        if not pm:
+            continue
+        pg, pi = pm.group(1), pm.group(2)
+        payload_ref = f"{pg}:{pi}"
+
+        # Check if text or sound
+        txt_path = events_dir / f"SkeletonAnimationEventText_{pg}_{pi}.json"
+        snd_path = events_dir / f"SkeletonAnimationEventSound_{pg}_{pi}.json"
+
+        if txt_path.exists():
+            txt_data = json.loads(txt_path.read_text(encoding="utf-8"))
+            label = txt_data.get("Label", "")
+            if label:
+                for an in anim_names:
+                    anim_info.setdefault(an, {"texts": set(), "sounds": set()})
+                    anim_info[an]["texts"].add(label)
+
+        elif snd_path.exists():
+            snd_data = json.loads(snd_path.read_text(encoding="utf-8"))
+            sound_ref = snd_data.get("Sound", "")
+            sm = re.search(r'<ref to (\d+):(\d+)>', sound_ref)
+            if sm:
+                sound_ref_to_anim.setdefault(f"{sm.group(1)}:{sm.group(2)}", []).extend(anim_names)
+
+# Deduplicate
+for k in sound_ref_to_anim:
+    sound_ref_to_anim[k] = list(set(sound_ref_to_anim[k]))
+
+print(f"  Text labels: {sum(1 for v in anim_info.values() if v['texts'])} anims")
+print(f"  Sound refs: {len(sound_ref_to_anim)} unique")
+
+# Export GraphSoundResource
+existing_gs = set()
+for f in events_dir.glob("GraphSoundResource_*.json"):
+    m = re.match(r'GraphSoundResource_(\d+)_(\d+)', f.stem)
+    if m:
+        existing_gs.add(f"{m.group(1)}:{m.group(2)}")
+
+new_gs = [r for r in sorted(sound_ref_to_anim.keys()) if r not in existing_gs]
+if new_gs:
+    print(f"  Exporting {len(new_gs)} GraphSoundResource objects...")
+    for i in range(0, len(new_gs), BATCH_SIZE):
+        batch = new_gs[i:i+BATCH_SIZE]
+        cmd = [str(odradek), "export", "-f", "json", "-s", game_src, "-o", str(events_dir)] + batch
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+
+# Extract ResourceName
+for sound_ref, anim_names in sound_ref_to_anim.items():
+    g, i = sound_ref.split(":")
+    gs_file = events_dir / f"GraphSoundResource_{g}_{i}.json"
+    if not gs_file.exists():
+        continue
+    gs_data = json.loads(gs_file.read_text(encoding="utf-8"))
+    rname = gs_data.get("ResourceName", "")
+    if rname:
+        clean_name = re.sub(r'[<>:"/\\|?*]', '_', rname)
+        for an in anim_names:
+            anim_info.setdefault(an, {"texts": set(), "sounds": set()})
+            anim_info[an]["sounds"].add(clean_name)
+
+print(f"  Sound names added to {sum(1 for v in anim_info.values() if v['sounds'])} anims")
+
+# ============================================================
+# Step 8: Rename SMD files - {text}_{sound}_{body/arm}_x_y.smd
+# ============================================================
+print("=" * 60)
+print("Step 8: Renaming SMD files to named format")
+print("=" * 60)
+
+
+def _build_new_name(stem: str) -> str:
+    """Build new filename from text/sound labels, skeleton type, and IDs."""
+    m = re.match(r'SkeletonAnimationResource_(\d+)_(\d+)', stem)
+    if not m:
+        return f"{stem}.smd"
+    x, y = m.group(1), m.group(2)
+
+    skel_type = anim_skeleton_info.get(stem, ("", "", ""))[2] if stem in anim_skeleton_info else ""
+    info = anim_info.get(stem, {"texts": set(), "sounds": set()})
+
+    text_part = "_".join(sorted(info["texts"]))
+    sound_part = "_".join(sorted(info["sounds"]))
+
+    parts = []
+    if text_part:
+        parts.append(text_part)
+    if sound_part:
+        parts.append(sound_part)
+    if skel_type:
+        parts.append(skel_type)
+    parts += [x, y]
+
+    return f"{'_'.join(parts)}.smd"
+
+
+# Rename SMD files
+smd_renamed = 0
+smd_nochange = 0
+for smd_file in sorted(smd_out_dir.glob("*.smd")):
+    stem = smd_file.stem
+    # If already renamed, extract x_y from the end
+    m = re.match(r'.*_(\d+_\d+)$', stem)
+    if m:
+        orig_stem = f"SkeletonAnimationResource_{m.group(1)}"
+    else:
+        orig_stem = stem
+
+    new_name = _build_new_name(orig_stem)
+    new_path = smd_out_dir / new_name
+
+    if smd_file.name != new_name:
+        new_path.unlink(missing_ok=True)
+        smd_file.replace(new_path)
+        print(f"  {smd_file.name} → {new_name}")
+        smd_renamed += 1
+    else:
+        smd_nochange += 1
+
+print(f"  Renamed: {smd_renamed}, Already correct: {smd_nochange}")
+
+print("=" * 60)
+print("All done!")

@@ -1,0 +1,10 @@
+*.edgeanima
+*.edgeskel
+*.blend
+*.json
+*.mp4
+*.mkv
+*.smd
+*.txt
+*.pyc
+BL_proxy/
