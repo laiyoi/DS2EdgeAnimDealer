@@ -32,6 +32,9 @@ decompiler_exe = utiles_dir / "edgeanimdecompiler64.exe"
 tosmd_exe = utiles_dir / "Edgetosmd_i.exe"
 
 odradek = Path(r"D:\下载\odradek\odradek.exe")
+odradeksharp = base_dir / "OdradekSharp" / "bin" / "Release" / "net10.0" / "odradeksharp.exe"
+odradek_map_json = base_dir / "odradek_anim_map.json"
+odradek_map_md = base_dir / "odradek_anim_map.md"
 game_src = r"K:\SteamLibrary\steamapps\common\DEATH STRANDING 2 - ON THE BEACH"
 
 BATCH_SIZE = 50
@@ -145,8 +148,15 @@ for anim_file in anim_files:
         pass  # txt already exists, skip
 
     # Step 4: Edgetosmd_i.exe — txt → SMD (outputs to CWD, same dir as txt)
+    # Skip if an already-renamed SMD for the same group_objId exists in smd_out_dir
+    m_xy = re.match(r'SkeletonAnimationResource_(\d+_\d+)', base_name)
+    xy_key = m_xy.group(1) if m_xy else ""
+    existing_for_xy = (
+        any(re.search(rf'(?:^|_){re.escape(xy_key)}(?:_|\.)', f.name) for f in smd_out_dir.glob("*.smd"))
+        if xy_key else False
+    )
     smd_orig_path = smd_out_dir / f"{base_name}.smd"
-    if not smd_orig_path.exists():
+    if not smd_orig_path.exists() and not existing_for_xy:
         print(f"  Running: Edgetosmd_i.exe {txt_out_path.name}")
         try:
             subprocess.run(
@@ -368,27 +378,146 @@ for sound_ref, anim_names in sound_ref_to_anim.items():
 print(f"  Sound names added to {sum(1 for v in anim_info.values() if v['sounds'])} anims")
 
 # ============================================================
-# Step 8: Rename SMD files - {text}_{sound}_{body/arm}_x_y.smd
+# Step 7.5: Load Odradek state/index mapping from OdradekSharp
+# ============================================================
+print("=" * 60)
+print("Step 7.5: Loading Odradek state/index mapping (OdradekSharp)")
+print("=" * 60)
+
+if not odradek_map_json.exists() and odradeksharp.exists() and Path(game_src).exists():
+    print("  Generating odradek_anim_map.json via OdradekSharp...")
+    try:
+        subprocess.run(
+            [
+                str(odradeksharp), "odradek-map", game_src,
+                "--out", str(odradek_map_json),
+                "--md", str(odradek_map_md),
+            ],
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        print(f"  WARNING: OdradekSharp odradek-map failed: {e}")
+
+# obj_key ("31126_12685") -> {"role": "arm"|"body", "index": int, "states": list[str], "remap_from": list[int]}
+odradek_meta: dict[str, dict] = {}
+
+if odradek_map_json.exists():
+    omap = json.loads(odradek_map_json.read_text(encoding="utf-8"))
+
+    def _build_state_by_idx(states_list: list[dict]) -> dict[int, list[str]]:
+        by_idx: dict[int, list[str]] = {}
+        for st in states_list:
+            sname = st.get("StateName", "")
+            if not sname:
+                continue
+            for idx in st.get("AllIndices", []):
+                by_idx.setdefault(int(idx), [])
+                if sname not in by_idx[int(idx)]:
+                    by_idx[int(idx)].append(sname)
+        return by_idx
+
+    arm_states_by_idx = _build_state_by_idx(omap.get("ArmStates", []))
+    body_states_by_idx = _build_state_by_idx(omap.get("BodyStates", []))
+
+    # Track ArmRemaps: ToIndex -> [FromIndex, ...]
+    arm_remap_from: dict[int, list[int]] = {}
+    for r in omap.get("ArmRemaps", []):
+        fi = int(r["FromIndex"])
+        ti = int(r["ToIndex"])
+        arm_remap_from.setdefault(ti, [])
+        if fi not in arm_remap_from[ti]:
+            arm_remap_from[ti].append(fi)
+
+    for role, comp_key, states_by_idx in [
+        ("arm", "ArmComponent", arm_states_by_idx),
+        ("body", "BodyComponent", body_states_by_idx),
+    ]:
+        comp = omap.get(comp_key) or {}
+        for anim in comp.get("Animations", []):
+            idx = anim.get("Index")
+            oid = anim.get("Id") or {}
+            gid = oid.get("GroupId")
+            oi = oid.get("ObjectIndex")
+            if idx is None or gid is None or oi is None:
+                continue
+            obj_key = f"{gid}_{oi}"
+            states = list(states_by_idx.get(int(idx), []))
+            remap_from = arm_remap_from.get(int(idx), []) if role == "arm" else []
+
+            # Inherit states from base animation if this is a remapped Arm variant
+            if not states and remap_from:
+                inherited: list[str] = []
+                for base_idx in remap_from:
+                    for s in states_by_idx.get(base_idx, []):
+                        if s not in inherited:
+                            inherited.append(s)
+                states = inherited
+
+            odradek_meta[obj_key] = {
+                "role": role,
+                "index": int(idx),
+                "states": states,
+                "remap_from": remap_from,
+            }
+
+            # Merge OdradekSharp-resolved event texts/sounds into anim_info (keeps existing event names too)
+            stem = f"SkeletonAnimationResource_{obj_key}"
+            for ev in anim.get("Events", []):
+                ev_text = ev.get("Text")
+                ev_sound = ev.get("SoundName")
+                if ev_text:
+                    anim_info.setdefault(stem, {"texts": set(), "sounds": set()})
+                    anim_info[stem]["texts"].add(re.sub(r'[<>:"/\\|?*]', '_', ev_text))
+                if ev_sound:
+                    anim_info.setdefault(stem, {"texts": set(), "sounds": set()})
+                    anim_info[stem]["sounds"].add(re.sub(r'[<>:"/\\|?*]', '_', ev_sound))
+
+    print(f"  Loaded Odradek metadata for {len(odradek_meta)} animations "
+          f"({sum(1 for v in odradek_meta.values() if v['states'])} with DS2.exe states)")
+else:
+    print(f"  NOTE: {odradek_map_json.name} not found; skipping Odradek state/index labels")
+
+# ============================================================
+# Step 8: Rename SMD files - {state}_{idx}_{text}_{sound}_{body/arm}_x_y{suffix}.smd
 # ============================================================
 print("=" * 60)
 print("Step 8: Renaming SMD files to named format")
 print("=" * 60)
 
 
-def _build_new_name(stem: str) -> str:
-    """Build new filename from text/sound labels, skeleton type, and IDs."""
+def _sanitize_token(s: str) -> str:
+    return re.sub(r'[<>:"/\\|?*\s]+', '_', s).strip('_')
+
+
+def _build_new_name(stem: str, manual_suffix: str = "") -> str:
+    """Build new filename from Odradek state/index, event text/sound labels, skeleton type, and IDs."""
     m = re.match(r'SkeletonAnimationResource_(\d+)_(\d+)', stem)
     if not m:
-        return f"{stem}.smd"
+        return f"{stem}{manual_suffix}.smd"
     x, y = m.group(1), m.group(2)
+    obj_key = f"{x}_{y}"
 
+    meta = odradek_meta.get(obj_key)
     skel_type = anim_skeleton_info.get(stem, ("", "", ""))[2] if stem in anim_skeleton_info else ""
-    info = anim_info.get(stem, {"texts": set(), "sounds": set()})
+    if not skel_type and meta:
+        skel_type = meta["role"]
 
-    text_part = "_".join(sorted(info["texts"]))
-    sound_part = "_".join(sorted(info["sounds"]))
+    info = anim_info.get(stem, {"texts": set(), "sounds": set()})
+    text_part = "_".join(sorted(_sanitize_token(t) for t in info["texts"] if t))
+    sound_part = "_".join(sorted(_sanitize_token(s) for s in info["sounds"] if s))
 
     parts = []
+    if meta:
+        states = meta["states"]
+        if states:
+            # Keep tag concise when shared across many states (e.g. wakeup/sleep)
+            state_tag = "+".join(states[:3]) + (f"+{len(states)-3}" if len(states) > 3 else "")
+            parts.append(state_tag)
+        if meta["remap_from"]:
+            base_str = "+".join(f"{b:02d}" for b in meta["remap_from"][:2])
+            parts.append(f"remap{base_str}")
+        parts.append(f"idx{meta['index']:02d}")
+
     if text_part:
         parts.append(text_part)
     if sound_part:
@@ -397,22 +526,37 @@ def _build_new_name(stem: str) -> str:
         parts.append(skel_type)
     parts += [x, y]
 
-    return f"{'_'.join(parts)}.smd"
+    base_name = "_".join(parts)
+    # Guard against Windows path length limits if many sound events exist
+    if len(base_name) + len(manual_suffix) > 190 and sound_part:
+        short_sound = sorted(_sanitize_token(s) for s in info["sounds"] if s)[0]
+        parts_short = [p for p in parts if p != sound_part]
+        insert_at = len(parts_short) - (3 if skel_type else 2)
+        parts_short.insert(insert_at, short_sound)
+        base_name = "_".join(parts_short)
+
+    return f"{base_name}{manual_suffix}.smd"
 
 
-# Rename SMD files
+# Rename SMD files (preserving any trailing manual suffix after {arm|body}_{x}_{y})
 smd_renamed = 0
 smd_nochange = 0
 for smd_file in sorted(smd_out_dir.glob("*.smd")):
     stem = smd_file.stem
-    # If already renamed, extract x_y from the end
-    m = re.match(r'.*_(\d+_\d+)$', stem)
-    if m:
-        orig_stem = f"SkeletonAnimationResource_{m.group(1)}"
+    manual_suffix = ""
+    m_named = re.match(r'^(?:.+_)?(?:arm|body)_(\d+_\d+)(.*)$', stem)
+    m_raw = re.match(r'^SkeletonAnimationResource_(\d+_\d+)(.*)$', stem)
+    if m_named:
+        orig_stem = f"SkeletonAnimationResource_{m_named.group(1)}"
+        manual_suffix = m_named.group(2)
+    elif m_raw:
+        orig_stem = f"SkeletonAnimationResource_{m_raw.group(1)}"
+        manual_suffix = m_raw.group(2)
     else:
-        orig_stem = stem
+        m_tail = re.match(r'.*_(\d+_\d+)$', stem)
+        orig_stem = f"SkeletonAnimationResource_{m_tail.group(1)}" if m_tail else stem
 
-    new_name = _build_new_name(orig_stem)
+    new_name = _build_new_name(orig_stem, manual_suffix)
     new_path = smd_out_dir / new_name
 
     if smd_file.name != new_name:

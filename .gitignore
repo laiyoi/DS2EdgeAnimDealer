@@ -1,6 +1,7 @@
 *.edgeanima
 *.edgeskel
 *.blend
+*.blend1
 *.json
 *.mp4
 *.mkv
@@ -8,3 +9,7 @@
 *.txt
 *.pyc
 BL_proxy/
+*.fbx
+*.zip
+*.csv
+utiles/
