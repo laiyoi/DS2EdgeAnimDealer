@@ -9,6 +9,7 @@ Blender 脚本：批量导入 arm/body SMD 动画对并渲染视频。
 import json
 from pathlib import Path
 
+import addon_utils
 import bpy
 
 
@@ -29,6 +30,43 @@ CONFIG = {
 # SMD 导入
 # ============================================================
 
+def ensure_smd_addon_enabled() -> bool:
+    """尝试自动启用已安装的 SMD / Blender Source Tools 插件（兼容旧版插件与 Blender 4.2+ 扩展）。"""
+    # 先检查算子是否已注册
+    for op_path in ("import_scene.smd", "valvesource.import_smd", "import_smd.smd"):
+        try:
+            op = bpy.ops
+            for part in op_path.split("."):
+                op = getattr(op, part)
+            if hasattr(op, "get_rna_type"):
+                op.get_rna_type()
+            return True
+        except Exception:
+            pass
+
+    # 搜索已安装的插件/扩展并尝试启用
+    candidates = []
+    for mod in addon_utils.modules():
+        name = mod.__name__
+        bl_info = getattr(mod, "bl_info", {}) or {}
+        title = str(bl_info.get("name", ""))
+        if any(k in name.lower() or k in title.lower() for k in ("valvesource", "source_tools", "source tools", "smd")):
+            candidates.append((name, title))
+
+    for mod_name, title in candidates:
+        try:
+            addon_utils.enable(mod_name, default_set=False, persistent=False)
+            print(f"  [INFO] 已自动启用 SMD 插件: {mod_name} ({title})")
+            return True
+        except Exception as e:
+            print(f"  [WARN] 启用插件 {mod_name} 失败: {e}")
+
+    print("[ERROR] 当前 Blender 未安装或无法启用 SMD 导入插件（如 Blender Source Tools）。")
+    print("  请在 Blender 中打开 Edit → Preferences → Get Extensions / Add-ons 安装并启用 'Blender Source Tools'，")
+    print("  或确认命令行调用的 blender.exe 与你平时装插件的是同一个版本。")
+    return False
+
+
 def import_smd(filepath: str) -> bool:
     """使用已安装的 SMD 插件导入 SMD 文件。"""
     importers_to_try = [
@@ -36,15 +74,23 @@ def import_smd(filepath: str) -> bool:
         ("valvesource.import_smd", {"filepath": filepath}),
         ("import_smd.smd", {"filepath": filepath}),
     ]
+    errors = []
     for op_path, kwargs in importers_to_try:
         try:
             op = bpy.ops
             for part in op_path.split("."):
                 op = getattr(op, part)
+            # 确认算子在 Blender 中确实已注册
+            if hasattr(op, "get_rna_type"):
+                op.get_rna_type()
             op(**kwargs)
             return True
-        except (AttributeError, RuntimeError, TypeError):
+        except Exception as e:
+            errors.append(f"{op_path}: {type(e).__name__}: {e}")
             continue
+    print("  [DEBUG] 所有 SMD 导入算子均失败:")
+    for err in errors:
+        print(f"    - {err}")
     return False
 
 
@@ -96,6 +142,9 @@ def main():
     print("=" * 80)
     print("批量导入 SMD 动画对并渲染视频")
     print("=" * 80)
+
+    if not ensure_smd_addon_enabled():
+        return
 
     # ---- 读取配对 JSON ----
     json_path = cfg["json_path"]

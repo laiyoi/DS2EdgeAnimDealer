@@ -398,6 +398,10 @@ if not odradek_map_json.exists() and odradeksharp.exists() and Path(game_src).ex
     except subprocess.CalledProcessError as e:
         print(f"  WARNING: OdradekSharp odradek-map failed: {e}")
 
+def _sanitize_token(s: str) -> str:
+    return re.sub(r'[<>:"/\\|?*\s]+', '_', s).strip('_')
+
+
 # obj_key ("31126_12685") -> {"role": "arm"|"body", "index": int, "states": list[str], "remap_from": list[int]}
 odradek_meta: dict[str, dict] = {}
 
@@ -428,9 +432,26 @@ if odradek_map_json.exists():
         if fi not in arm_remap_from[ti]:
             arm_remap_from[ti].append(fi)
 
-    for role, comp_key, states_by_idx in [
-        ("arm", "ArmComponent", arm_states_by_idx),
-        ("body", "BodyComponent", body_states_by_idx),
+    arm_list_meta: list[dict] = []
+    body_list_meta: list[dict] = []
+
+    def _short_sound_label(sound_name: str) -> str:
+        s = _sanitize_token(sound_name)
+        s = re.sub(r'^sd_sfx_(?:odr|odradek|bb)_sam_', '', s, flags=re.IGNORECASE)
+        return s
+
+    def _sound_stems(sounds: list[str]) -> set[str]:
+        stems = set()
+        for s in sounds:
+            sl = re.sub(r'^sd_sfx_(?:odr|odradek|bb)_sam_', '', s.lower())
+            sl = re.sub(r'_(?:st|ed|lp|start|end|ready|single|oneshot|short|a|b|01|02|1st|2nd|3rd)$', '', sl)
+            if sl:
+                stems.add(sl)
+        return stems
+
+    for role, comp_key, states_by_idx, bucket in [
+        ("arm", "ArmComponent", arm_states_by_idx, arm_list_meta),
+        ("body", "BodyComponent", body_states_by_idx, body_list_meta),
     ]:
         comp = omap.get(comp_key) or {}
         for anim in comp.get("Animations", []):
@@ -453,12 +474,20 @@ if odradek_map_json.exists():
                             inherited.append(s)
                 states = inherited
 
-            odradek_meta[obj_key] = {
+            own_sounds = [ev["SoundName"] for ev in anim.get("Events", []) if ev.get("SoundName")]
+            entry = {
+                "obj_key": obj_key,
                 "role": role,
                 "index": int(idx),
+                "approx_frames": int(anim.get("ApproxFrames", 0)),
                 "states": states,
                 "remap_from": remap_from,
+                "own_sounds": own_sounds,
+                "sound_stems": _sound_stems(own_sounds),
+                "partner_hint": "",
             }
+            odradek_meta[obj_key] = entry
+            bucket.append(entry)
 
             # Merge OdradekSharp-resolved event texts/sounds into anim_info (keeps existing event names too)
             stem = f"SkeletonAnimationResource_{obj_key}"
@@ -472,8 +501,73 @@ if odradek_map_json.exists():
                     anim_info.setdefault(stem, {"texts": set(), "sounds": set()})
                     anim_info[stem]["sounds"].add(re.sub(r'[<>:"/\\|?*]', '_', ev_sound))
 
+    # Align Arm[0..92] <-> Body[0..63] via weighted LCS on ApproxFrames + States + SoundStems
+    # so paired animations can share state/sound hints when one side has no Event of its own.
+    base_arms = [a for a in sorted(arm_list_meta, key=lambda x: x["index"]) if not a["remap_from"]]
+    all_bodies = sorted(body_list_meta, key=lambda x: x["index"])
+    n_a, n_b = len(base_arms), len(all_bodies)
+    dp = [[0] * (n_b + 1) for _ in range(n_a + 1)]
+    ch = [[0] * (n_b + 1) for _ in range(n_a + 1)]
+    for i in range(1, n_a + 1):
+        a = base_arms[i - 1]
+        for j in range(1, n_b + 1):
+            b = all_bodies[j - 1]
+            best, act = dp[i - 1][j], 2
+            if dp[i][j - 1] > best:
+                best, act = dp[i][j - 1], 3
+            if a["approx_frames"] > 0 and a["approx_frames"] == b["approx_frames"]:
+                sc = 10 + (100 if set(a["states"]) & set(b["states"]) else 0) + (30 if a["sound_stems"] & b["sound_stems"] else 0)
+                if dp[i - 1][j - 1] + sc > best:
+                    best, act = dp[i - 1][j - 1] + sc, 1
+            dp[i][j], ch[i][j] = best, act
+
+    arm_by_idx = {a["index"]: a for a in arm_list_meta}
+    arm_idx_partner_body: dict[int, dict] = {}
+    i, j = n_a, n_b
+    while i > 0 and j > 0:
+        if ch[i][j] == 1:
+            a, b = base_arms[i - 1], all_bodies[j - 1]
+            arm_idx_partner_body[a["index"]] = b
+            # Propagate states if one side is missing states
+            if not a["states"] and b["states"]:
+                a["states"] = list(b["states"])
+            elif not b["states"] and a["states"]:
+                b["states"] = list(a["states"])
+            # Propagate concise partner sound hint if one side has no own sound
+            if not a["own_sounds"] and b["own_sounds"]:
+                a["partner_hint"] = f"pair_{_short_sound_label(b['own_sounds'][0])}"
+            elif not b["own_sounds"] and a["own_sounds"]:
+                b["partner_hint"] = f"pair_{_short_sound_label(a['own_sounds'][0])}"
+            i -= 1
+            j -= 1
+        elif ch[i][j] == 2:
+            i -= 1
+        else:
+            j -= 1
+
+    # Also propagate partner sound/state hint to ArmRemaps variants from their base Arm's partner
+    for a in arm_list_meta:
+        if not a["remap_from"]:
+            continue
+        for base_idx in a["remap_from"]:
+            base_a = arm_by_idx.get(base_idx)
+            pb = arm_idx_partner_body.get(base_idx)
+            if not a["states"]:
+                if base_a and base_a["states"]:
+                    a["states"] = list(base_a["states"])
+                elif pb and pb["states"]:
+                    a["states"] = list(pb["states"])
+            if not a["own_sounds"] and not a["partner_hint"]:
+                if base_a and base_a["own_sounds"]:
+                    a["partner_hint"] = f"pair_{_short_sound_label(base_a['own_sounds'][0])}"
+                elif pb and pb["own_sounds"]:
+                    a["partner_hint"] = f"pair_{_short_sound_label(pb['own_sounds'][0])}"
+            if a["states"] or a["partner_hint"]:
+                break
+
     print(f"  Loaded Odradek metadata for {len(odradek_meta)} animations "
-          f"({sum(1 for v in odradek_meta.values() if v['states'])} with DS2.exe states)")
+          f"({sum(1 for v in odradek_meta.values() if v['states'])} with DS2.exe states, "
+          f"{sum(1 for v in odradek_meta.values() if v['partner_hint'])} with partner hints)")
 else:
     print(f"  NOTE: {odradek_map_json.name} not found; skipping Odradek state/index labels")
 
@@ -483,10 +577,6 @@ else:
 print("=" * 60)
 print("Step 8: Renaming SMD files to named format")
 print("=" * 60)
-
-
-def _sanitize_token(s: str) -> str:
-    return re.sub(r'[<>:"/\\|?*\s]+', '_', s).strip('_')
 
 
 def _build_new_name(stem: str, manual_suffix: str = "") -> str:
@@ -517,6 +607,8 @@ def _build_new_name(stem: str, manual_suffix: str = "") -> str:
             base_str = "+".join(f"{b:02d}" for b in meta["remap_from"][:2])
             parts.append(f"remap{base_str}")
         parts.append(f"idx{meta['index']:02d}")
+        if not sound_part and meta.get("partner_hint"):
+            parts.append(meta["partner_hint"])
 
     if text_part:
         parts.append(text_part)
